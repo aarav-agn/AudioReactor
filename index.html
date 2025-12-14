@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>High-Sensitivity Audio Visualizer</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Segoe UI', sans-serif; }
+        
+        #overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: radial-gradient(circle, #1a1a1a, #000000); display: flex; flex-direction: column; justify-content: center; align-items: center; z-index: 100; transition: opacity 0.5s; cursor: pointer;}
+        #overlay h1 { color: white; font-size: 3rem; margin: 0; text-shadow: 0 0 20px #00ffcc; letter-spacing: 5px; }
+        #overlay p { color: #00ffcc; font-size: 1.2rem; margin-top: 10px; animation: pulse 0.5s infinite alternate; }
+
+        #ui { position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%); display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; z-index: 10; opacity: 0; transition: opacity 1s; width: 90%; }
+        
+        button { background: rgba(0, 0, 0, 0.6); border: 1px solid #555; color: #eee; padding: 10px 20px; cursor: pointer; border-radius: 30px; font-size: 0.9rem; transition: all 0.1s; backdrop-filter: blur(4px); text-transform: uppercase; font-weight: 600; letter-spacing: 1px;}
+        button:hover { border-color: #00ffcc; color: #00ffcc; box-shadow: 0 0 15px rgba(0, 255, 204, 0.4); transform: scale(1.05); }
+        button.active { background: #00ffcc; color: #000; border-color: #00ffcc; box-shadow: 0 0 20px #00ffcc; }
+        
+        #btn-auto { border-color: #ff0055; color: #ff0055; }
+        #btn-auto.active { background: #ff0055; color: white; border-color: #ff0055; box-shadow: 0 0 20px #ff0055; }
+
+        #hud { position: absolute; top: 20px; left: 20px; color: #888; font-size: 0.8rem; pointer-events: none; }
+        #hud strong { color: #fff; }
+
+        @keyframes pulse { from { opacity: 0.5; transform: scale(0.95); } to { opacity: 1; transform: scale(1.05); } }
+    </style>
+    
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="overlay">
+        <h1>SONIC BOOM</h1>
+        <p>TAP TO START</p>
+    </div>
+
+    <div id="hud">
+        Sensitivity: <strong>HIGH</strong><br>
+        Particles: <strong>22,000</strong><br>
+        Mode: <strong id="effect-text">Sphere</strong>
+    </div>
+
+    <div id="ui">
+        <button onclick="setShape('sphere')" class="active">Sphere</button>
+        <button onclick="setShape('dna')">🧬 DNA</button>
+        <button onclick="setShape('wave')">🌊 Wave</button>
+        <button onclick="setShape('saturn')">🪐 Saturn</button>
+        <button onclick="setShape('heart')">❤️ Heart</button>
+        <button onclick="setShape('cube')">🧊 Cube</button> <div style="width: 20px;"></div>
+        <button id="btn-auto" onclick="toggleAuto()">🤖 Auto-DJ</button>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+        // --- Config ---
+        const PARTICLE_COUNT = 22000;
+        const PARTICLE_SIZE = 0.12;
+        const MORPH_SPEED = 0.08; // Faster morphing for snappier transitions
+
+        // --- Globals ---
+        let scene, camera, renderer, particles, geometry, material, controls;
+        let composer, bloomPass;
+        let targetPositions = new Float32Array(PARTICLE_COUNT * 3);
+        let currentShape = 'sphere';
+        let clock = new THREE.Clock();
+        
+        // Interaction
+        let mouse = new THREE.Vector2();
+        let raycaster = new THREE.Raycaster();
+        let plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+        let mouseWorldPos = new THREE.Vector3();
+
+        // Audio
+        let audioContext, analyser, dataArray;
+        let bass = 0, mid = 0, treble = 0;
+        let bassHistory = []; // To smooth out the jitter
+        let isAudioActive = false;
+        let autoPilot = false;
+        let lastBeatTime = 0;
+
+        init();
+
+        function init() {
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000000, 0.025);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = 32;
+
+            renderer = new THREE.WebGLRenderer({ antialias: false });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            renderer.toneMapping = THREE.ACESFilmicToneMapping;
+            renderer.toneMappingExposure = 1.2;
+            document.body.appendChild(renderer.domElement);
+
+            // Post-Processing
+            const renderScene = new RenderPass(scene, camera);
+            bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+            bloomPass.threshold = 0.1;
+            bloomPass.strength = 1.5; 
+            bloomPass.radius = 0.8;
+
+            composer = new EffectComposer(renderer);
+            composer.addPass(renderScene);
+            composer.addPass(bloomPass);
+
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.autoRotate = true;
+            controls.autoRotateSpeed = 1.0;
+
+            createParticles();
+
+            window.addEventListener('resize', onResize);
+            window.addEventListener('mousemove', onMouseMove);
+            document.getElementById('overlay').addEventListener('click', startAudio);
+            
+            // UI Helpers
+            window.setShape = (shape) => {
+                currentShape = shape;
+                calculateTargetShape(shape);
+                updateButtons(shape);
+            };
+
+            window.toggleAuto = () => {
+                autoPilot = !autoPilot;
+                const btn = document.getElementById('btn-auto');
+                btn.classList.toggle('active', autoPilot);
+            };
+
+            animate();
+        }
+
+        function createParticles() {
+            geometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(PARTICLE_COUNT * 3);
+            const colors = new Float32Array(PARTICLE_COUNT * 3);
+
+            const colorObj = new THREE.Color();
+            for(let i=0; i<PARTICLE_COUNT; i++) {
+                positions[i*3] = (Math.random()-0.5)*60;
+                positions[i*3+1] = (Math.random()-0.5)*60;
+                positions[i*3+2] = (Math.random()-0.5)*60;
+                
+                colorObj.setHSL(Math.random(), 0.8, 0.5);
+                colors[i*3] = colorObj.r;
+                colors[i*3+1] = colorObj.g;
+                colors[i*3+2] = colorObj.b;
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+            const sprite = new THREE.TextureLoader().load('https://threejs.org/examples/textures/sprites/spark1.png');
+
+            material = new THREE.PointsMaterial({
+                size: PARTICLE_SIZE,
+                map: sprite,
+                vertexColors: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false,
+                transparent: true,
+                opacity: 0.9
+            });
+
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+            calculateTargetShape('sphere');
+        }
+
+        // --- Math Shapes ---
+        function calculateTargetShape(type) {
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const idx = i * 3;
+                let x, y, z;
+
+                if (type === 'sphere') {
+                    const r = 12;
+                    const phi = Math.acos(-1 + (2 * i) / PARTICLE_COUNT);
+                    const theta = Math.sqrt(PARTICLE_COUNT * Math.PI) * phi;
+                    x = r * Math.cos(theta) * Math.sin(phi);
+                    y = r * Math.sin(theta) * Math.sin(phi);
+                    z = r * Math.cos(phi);
+                }
+                else if (type === 'dna') {
+                    const t = i * 0.05; 
+                    const r = 5;
+                    if (i % 2 === 0) {
+                        x = r * Math.cos(t);
+                        z = r * Math.sin(t);
+                        y = (i * 0.008) - 20; 
+                    } else {
+                        x = r * Math.cos(t + Math.PI);
+                        z = r * Math.sin(t + Math.PI);
+                        y = (i * 0.008) - 20;
+                    }
+                    // Spiral twist
+                    const rot = y * 0.3;
+                    const tx = x * Math.cos(rot) - z * Math.sin(rot);
+                    const tz = x * Math.sin(rot) + z * Math.cos(rot);
+                    x = tx; z = tz;
+                }
+                else if (type === 'wave') {
+                    const width = 50;
+                    const depth = 50;
+                    const cols = 150;
+                    const rows = Math.floor(PARTICLE_COUNT / cols);
+                    const col = i % cols;
+                    const row = Math.floor(i / cols);
+                    
+                    x = (col / cols) * width - (width/2);
+                    z = (row / rows) * depth - (depth/2);
+                    // Initial flat state, animated in loop
+                    y = 0; 
+                }
+                else if (type === 'cube') {
+                     // Random point inside cube
+                     const s = 20;
+                     x = (Math.random() - 0.5) * s;
+                     y = (Math.random() - 0.5) * s;
+                     z = (Math.random() - 0.5) * s;
+                }
+                else if (type === 'saturn') {
+                    if (i < PARTICLE_COUNT * 0.6) {
+                        const r = 7;
+                        const phi = Math.acos(-1 + (2 * i) / (PARTICLE_COUNT*0.6));
+                        const theta = Math.sqrt((PARTICLE_COUNT*0.6) * Math.PI) * phi;
+                        x = r * Math.cos(theta) * Math.sin(phi);
+                        y = r * Math.sin(theta) * Math.sin(phi);
+                        z = r * Math.cos(phi);
+                    } else {
+                        const angle = Math.random() * Math.PI * 2;
+                        const r = 11 + Math.random() * 8;
+                        x = Math.cos(angle) * r;
+                        z = Math.sin(angle) * r;
+                        y = (Math.random()-0.5) * 0.3; 
+                        const tilt = 0.4;
+                        const ty = y * Math.cos(tilt) - z * Math.sin(tilt);
+                        const tz = y * Math.sin(tilt) + z * Math.cos(tilt);
+                        y = ty; z = tz;
+                    }
+                }
+                else { // Heart
+                    const t = (i / PARTICLE_COUNT) * Math.PI * 2;
+                    const r = 0.6;
+                    x = 16 * Math.pow(Math.sin(t), 3);
+                    y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+                    z = (Math.random() - 0.5) * 4;
+                    x *= r; y *= r; z *= r;
+                }
+
+                targetPositions[idx] = x;
+                targetPositions[idx+1] = y;
+                targetPositions[idx+2] = z;
+            }
+        }
+
+        // --- Interaction ---
+        function onMouseMove(event) {
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+            raycaster.setFromCamera(mouse, camera);
+            const target = new THREE.Vector3();
+            raycaster.ray.intersectPlane(plane, target);
+            mouseWorldPos.copy(target);
+        }
+
+        function updateButtons(shape) {
+            document.querySelectorAll('button').forEach(b => b.classList.remove('active'));
+            const btn = document.querySelector(`button[onclick="setShape('${shape}')"]`);
+            if(btn) btn.classList.add('active');
+            if(autoPilot) document.getElementById('btn-auto').classList.add('active');
+            document.getElementById('effect-text').innerText = shape.toUpperCase();
+        }
+
+        // --- Audio ---
+        async function startAudio() {
+            try {
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                analyser = audioContext.createAnalyser();
+                analyser.fftSize = 1024; // Lower FFT size = Faster response
+                analyser.smoothingTimeConstant = 0.6; // Less smoothing = Snappier
+                
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                const source = audioContext.createMediaStreamSource(stream);
+                source.connect(analyser);
+                
+                dataArray = new Uint8Array(analyser.frequencyBinCount);
+                isAudioActive = true;
+                
+                document.getElementById('overlay').style.opacity = 0;
+                setTimeout(() => document.getElementById('overlay').remove(), 500);
+                document.getElementById('ui').style.opacity = 1;
+            } catch(e) {
+                alert("Microphone Error: " + e);
+            }
+        }
+
+        function analyzeAudio(time) {
+            if(!isAudioActive) return;
+
+            analyser.getByteFrequencyData(dataArray);
+
+            // BASS: Focus on lower bins (0-10) 
+            // We use an exponential curve to separate noise from beats
+            let bSum = 0;
+            for(let i=0; i<10; i++) bSum += dataArray[i];
+            let rawBass = bSum / 10; 
+            
+            // EXPONENTIAL SENSITIVITY: 
+            // Normalize to 0-1, then power of 3. 
+            // This makes 50% volume feel like 12%, but 90% volume feel like 72%. 
+            // It makes the drops POP.
+            bass = Math.pow(rawBass / 255, 3) * 3.0; 
+
+            // TREBLE: Focus on high bins (snare, hi-hat)
+            let tSum = 0;
+            for(let i=100; i<150; i++) tSum += dataArray[i];
+            treble = (tSum / 50) / 255;
+
+            // Auto-Pilot
+            if (autoPilot) {
+                // If massive bass hit detected and cooldown passed
+                if (bass > 0.6 && time - lastBeatTime > 4) {
+                    lastBeatTime = time;
+                    const shapes = ['sphere', 'dna', 'wave', 'saturn', 'heart', 'cube'];
+                    const next = shapes[Math.floor(Math.random() * shapes.length)];
+                    setShape(next);
+                }
+            }
+        }
+
+        // --- Loop ---
+        function animate() {
+            requestAnimationFrame(animate);
+            const time = clock.getElapsedTime();
+            
+            analyzeAudio(time);
+
+            // Audio-driven variables
+            // Pulse: Increases size of the whole system
+            const pulse = isAudioActive ? bass * 1.5 : 0; 
+            
+            const positions = geometry.attributes.position.array;
+            const colors = geometry.attributes.color.array;
+
+            const hueBase = time * 0.1;
+            const tempColor = new THREE.Color();
+
+            for(let i=0; i<PARTICLE_COUNT; i++) {
+                const idx = i * 3;
+                let tx = targetPositions[idx];
+                let ty = targetPositions[idx+1];
+                let tz = targetPositions[idx+2];
+
+                // 1. WAVE ANIMATION
+                // We add the wave logic here in the loop so it moves
+                if (currentShape === 'wave') {
+                    // Distance from center determines wave offset
+                    const dist = Math.sqrt(tx*tx + tz*tz);
+                    // Wave height driven by Bass
+                    ty = Math.sin(dist * 0.2 - time * 3) * (2 + bass * 15);
+                }
+
+                // 2. DNA TWIST
+                if (currentShape === 'dna') {
+                    // Twist reacts to bass
+                    const rot = (bass * 0.1); 
+                    const x = tx; const z = tz;
+                    tx = x * Math.cos(rot) - z * Math.sin(rot);
+                    tz = x * Math.sin(rot) + z * Math.cos(rot);
+                }
+
+                // 3. EXPLOSIVE EXPANSION (The "Pop")
+                // We push particles away from center based on Bass
+                const expansion = 1 + (pulse * 0.4); 
+                tx *= expansion;
+                ty *= expansion;
+                tz *= expansion;
+
+                // 4. MOUSE REPULSION
+                const dx = positions[idx] - mouseWorldPos.x;
+                const dy = positions[idx+1] - mouseWorldPos.y;
+                const dMouse = Math.sqrt(dx*dx + dy*dy);
+                if (dMouse < 8) {
+                    const force = (8 - dMouse) * 2;
+                    tx += (dx / dMouse) * force;
+                    ty += (dy / dMouse) * force;
+                }
+
+                // 5. LERP (Smoothing)
+                // We use a dynamic speed. If bass is high, we move FASTER (snap)
+                const currentSpeed = MORPH_SPEED + (bass * 0.1);
+                positions[idx] += (tx - positions[idx]) * currentSpeed;
+                positions[idx+1] += (ty - positions[idx+1]) * currentSpeed;
+                positions[idx+2] += (tz - positions[idx+2]) * currentSpeed;
+
+                // 6. COLORING
+                // Brightness = Base + Bass Hit + Treble Shimmer
+                const brightness = 0.4 + (bass * 0.6) + (treble * 0.4);
+                // Hue shifts slightly on beat
+                const hue = (hueBase + (ty * 0.02) + (bass * 0.1)) % 1;
+                
+                tempColor.setHSL(hue, 0.8, brightness);
+                colors[idx] = tempColor.r;
+                colors[idx+1] = tempColor.g;
+                colors[idx+2] = tempColor.b;
+            }
+
+            geometry.attributes.position.needsUpdate = true;
+            geometry.attributes.color.needsUpdate = true;
+
+            // Bloom gets very strong on Bass hits
+            bloomPass.strength = 1.2 + (bass * 3.0);
+            
+            // Camera shake on heavy beats
+            if (bass > 0.5) {
+                camera.position.x += (Math.random()-0.5) * 0.2;
+                camera.position.y += (Math.random()-0.5) * 0.2;
+            }
+
+            controls.update();
+            composer.render();
+        }
+
+        function onResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        }
+    </script>
+</body>
+</html>
